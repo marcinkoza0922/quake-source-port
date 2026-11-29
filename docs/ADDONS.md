@@ -461,13 +461,25 @@ floor gel within 44 u (+0.6 r) is washed off.
   splash droplets (capped at 120 on high, 48 on low) drawn in a non-gel
   translucent batch, a hiss loop (jet / fan, channel 7), splashes; blood
   surface marks within 44 u of each end are removed (`Blood::wash`).
-- Model: `assets/washer/` (nano-banana-pro concept
-  `01a1d71e-0b15-7650-b42c-64a73647d9fd`, meshy-t2.5 2,498 tris + meshy-7,
-  task `01a1d721-4189-74a0-b4a3-702bf531235d`), imported with `--length 30
-  --gain 0.6 --flip`, then re-unwrapped (`tools/relayout_toy_uv.py`; the import
-  left one island per triangle on 5.6% of the atlas) and cleaned by
-  `tools/clean_toy_texture.py --from` to a worn copper-brown tank and dark
-  steel hose (commands in `assets/washer/import.json`).
+- Model (2026-11-29): no source asset; `python3 tools/build_washer.py`
+  (numpy/scipy, id1 palette) computes `assets/washer/`: 3982 triangles,
+  nozzle at +X, lance axis at z = 0, 512² atlas at 9.4 texels per unit.
+  An original design for the view from behind: a worn yellow spray gun with
+  a rubber pistol grip and a long trigger lever carries a strapped copper
+  pressure tank; the gauge on the tank's rear head faces the player, a blue
+  sight glass runs along its left, a relief valve with a red pull ring sits
+  on its upper left (off the top line, which leads the eye to the nozzle),
+  a yellow warning plate on its upper right, and a brass elbow feeds the
+  gun. A twin steel lance with a ribbed rubber fore-grip ends in a brass
+  quick coupler and a turbo nozzle with a red tip. The skin is painted per
+  texel like the stickybomb's (occlusion, worn edges, rivets, seams), with
+  a baked highlight and hammer dents on the copper, verdigris round its
+  fittings and running down from them, paint worn to steel on the yellow's
+  edges. It replaced a Meshy import whose first-person view was the backs
+  of two beige tanks. Held like the portal gun, 6 u further out, 4 u lower
+  and tipped up 12° (`water_fx.rs` `PUSH`/`DROP`/`TILT`); the local jet
+  starts at the nozzle (`MUZZLE`, through the same pose and the Right/Left
+  offset), so on screen the lance runs straight up into the jet.
 - Menu: Add-ons → Gel Sprayer (Gel Quality `addon_gel_quality` low/high, default high), Powerwasher, Powerwasher Push, Jet Quality (`addon_washer_quality` low/high, default high) (`menu_options gel` / `menu_options washer`).
 ### Male-to-male cable (`addon_cable`, `addons/cable.rs`, `cable_rope.rs`; `src/addons/cable_fx.rs`, `cable_rope_fx.rs`, `cable_glow.rs`)
 The player holds one plug in each hand. Alt-fire on a surface that takes

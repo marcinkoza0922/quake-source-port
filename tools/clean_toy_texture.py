@@ -1,6 +1,6 @@
 """Clean a baked toy texture (texture.rgb.zlib) so it quantises without splotches.
 
-python3 tools/clean_toy_texture.py assets/washer [--mdl model.mdl.zlib] [--from OLD.mdl.zlib]
+python3 tools/clean_toy_texture.py assets/<toy> [--mdl model.mdl.zlib] [--from OLD.mdl.zlib]
     [--chroma 5] [--luma 3] [--detail 0.5] [--gain 1] [--keep-mask] [--keep-glow]
     [--ramps 0,10] [--ramp-map 7:5,...] [--contrast 1.0] [--palette gfx/palette.lmp]
     [--preview out.png] [--dry-run]

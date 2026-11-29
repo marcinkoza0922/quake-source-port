@@ -26,6 +26,14 @@ const MAX_SPLASHES_LOW: usize = 48;
 const WIDTH: (f32, f32) = (1.6, 4.5);
 const WATER: [u8; 3] = [150, 200, 235];
 pub const WASH_RADIUS: f32 = 44.0;
+/// The nozzle's orifice in the model (tools/build_washer.py `NOZZLE`).
+const MUZZLE: f32 = 27.0;
+/// Forward push past the portal gun's spot, drop below it, and how far the
+/// muzzle is raised (degrees): the tank's gauge turns towards the player and
+/// on screen the lance runs straight up into the jet.
+const PUSH: f32 = 6.0;
+const DROP: f32 = 4.0;
+const TILT: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Jet {
@@ -136,20 +144,37 @@ impl WaterFx {
         self.jets.get(owner).is_some_and(|j| j.mode != 0 && time - j.seen < 0.2)
     }
 
-    pub fn weapon(&self, owner: usize, time: f64, view: View, lv: &mut crate::assets::Level, fs: &qcore::fs::Fs, r: &mut Renderer) -> Option<RenderEntity> {
-        let id = super::toy_model::get("@powerwasher", include_bytes!("../../assets/washer/model.mdl.zlib"), include_bytes!("../../assets/washer/texture.rgb.zlib"), false, lv, fs, r)?;
+    /// The held washer's origin and angles (before the Right/Left offset),
+    /// shaking while it sprays.
+    fn hold(&self, owner: usize, time: f64, view: &View) -> (Vec3, [f32; 3]) {
         let shake = if self.spraying(owner, time) { (time as f32 * 70.0).sin() * 0.3 - 0.8 } else { 0.0 };
         let bob = (time as f32 * 2.5).sin() * 0.15;
+        let (origin, mut angles) = crate::view::weapon::portal_pose(*view, bob, 0.0);
         let (f, _, u) = angle_vectors(view.angles.into());
-        let origin = (Vec3::from(view.origin) + f * (24.0 + shake) - u * (17.0 + bob)).to_array();
-        let angles = [-view.angles[0], view.angles[1], view.angles[2]];
-        Some(RenderEntity { model: id, origin, angles, viewmodel: true, ..Default::default() })
+        angles[0] += TILT;
+        (Vec3::from(origin) + f * (PUSH + shake) - u * DROP, angles)
+    }
+
+    /// Where the local player's jet leaves the nozzle, and the aim.
+    fn muzzle(&self, owner: usize, view: &View, side: f32) -> (Vec3, Vec3) {
+        let (origin, angles) = self.hold(owner, self.time, view);
+        let (vf, vr, _) = angle_vectors(view.angles.into());
+        // alias pitch is negated: this is the lance's direction
+        let (lance, _, _) = angle_vectors([-angles[0], angles[1], angles[2]].into());
+        (origin + vr * side + lance * MUZZLE, vf)
+    }
+
+    pub fn weapon(&self, owner: usize, time: f64, view: View, lv: &mut crate::assets::Level, fs: &qcore::fs::Fs, r: &mut Renderer) -> Option<RenderEntity> {
+        let id = super::toy_model::get("@powerwasher", include_bytes!("../../assets/washer/model.mdl.zlib"), include_bytes!("../../assets/washer/texture.rgb.zlib"), false, lv, fs, r)?;
+        let (origin, angles) = self.hold(owner, time, &view);
+        Some(RenderEntity { model: id, origin: origin.to_array(), angles, viewmodel: true, ..Default::default() })
     }
 
     /// Droplet streams and splashes. `me` is the local player (0-based),
-    /// whose jets leave the view model's muzzle.
+    /// whose jets leave the view model's nozzle; `side` is the view model's
+    /// Right/Left offset.
     #[allow(clippy::too_many_arguments)]
-    pub fn frame(&mut self, cl: &qclient::ClientState, me: usize, view: &View, gravity: f32, quality: u32, snd: Option<&SoundSystem>, r: &mut Renderer, geom: &mut Geometry) {
+    pub fn frame(&mut self, cl: &qclient::ClientState, me: usize, view: &View, side: f32, gravity: f32, quality: u32, snd: Option<&SoundSystem>, r: &mut Renderer, geom: &mut Geometry) {
         let dt = (cl.time - self.time).clamp(0.0, 0.1) as f32;
         self.time = cl.time;
         let now = cl.time;
@@ -184,19 +209,20 @@ impl WaterFx {
                 p
             }
         };
-        self.emit_geometry(cl, me, view, quality, pic, geom);
+        self.emit_geometry(cl, me, view, side, quality, pic, geom);
     }
 
-    fn emit_geometry(&self, cl: &qclient::ClientState, me: usize, view: &View, quality: u32, pic: PicId, geom: &mut Geometry) {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_geometry(&self, cl: &qclient::ClientState, me: usize, view: &View, side: f32, quality: u32, pic: PicId, geom: &mut Geometry) {
         let high = quality > 0;
-        let (vf, vr, vu) = angle_vectors(view.angles.into());
+        let (_, vr, vu) = angle_vectors(view.angles.into());
         let eye = Vec3::from(view.origin);
         let segments = if high { SEGMENTS_HIGH } else { SEGMENTS_LOW };
         let drops = if high { DROPS_HIGH } else { DROPS_LOW };
         let t = self.time as f32;
         let ribbon_first = geom.1.len() as u32;
         for (o, j) in self.jets.iter().enumerate().filter(|(_, j)| j.mode != 0) {
-            let Some((start, aim)) = jet_origin(cl, o, me, eye, vf, vu) else { continue };
+            let Some((start, aim)) = self.jet_origin(cl, o, me, view, side) else { continue };
             let fan = if j.mode == 1 { 1.0 } else { 0.7 };
             for (k, &end) in j.ends().iter().enumerate() {
                 ribbon(geom, eye, start, aim, end, segments, fan, k as f32, t, high);
@@ -209,7 +235,7 @@ impl WaterFx {
         let drops_first = geom.1.len() as u32;
         let drop_alpha = if high { 185 } else { 195 };
         for (o, j) in self.jets.iter().enumerate().filter(|(_, j)| j.mode != 0) {
-            let Some((start, aim)) = jet_origin(cl, o, me, eye, vf, vu) else { continue };
+            let Some((start, aim)) = self.jet_origin(cl, o, me, view, side) else { continue };
             for (k, &end) in j.ends().iter().enumerate() {
                 let len = (end - start).length();
                 let bend = if aim == Vec3::ZERO { (start + end) * 0.5 } else { start + aim * len.min(48.0) };
@@ -238,14 +264,14 @@ impl WaterFx {
             }
         }
     }
-}
 
-fn jet_origin(cl: &qclient::ClientState, owner: usize, me: usize, eye: Vec3, vf: Vec3, vu: Vec3) -> Option<(Vec3, Vec3)> {
-    if owner == me {
-        Some((eye + vf * 34.0 - vu * 9.0, vf))
-    } else {
-        let e = cl.entities.get(owner + 1)?;
-        Some((Vec3::from(e.origin) + Vec3::new(0.0, 0.0, 16.0), Vec3::ZERO))
+    fn jet_origin(&self, cl: &qclient::ClientState, owner: usize, me: usize, view: &View, side: f32) -> Option<(Vec3, Vec3)> {
+        if owner == me {
+            Some(self.muzzle(owner, view, side))
+        } else {
+            let e = cl.entities.get(owner + 1)?;
+            Some((Vec3::from(e.origin) + Vec3::new(0.0, 0.0, 16.0), Vec3::ZERO))
+        }
     }
 }
 
@@ -334,7 +360,7 @@ mod tests {
         let view = View::default();
 
         let mut high = Geometry::default();
-        w.emit_geometry(&cl, 0, &view, 1, PicId(0), &mut high);
+        w.emit_geometry(&cl, 0, &view, 0.0, 1, PicId(0), &mut high);
         assert_eq!(high.2.len(), 2);
         assert!(high.2[0].gel);
         assert!(!high.2[1].gel);
@@ -343,7 +369,7 @@ mod tests {
 
         let mut low = Geometry::default();
         w.splashes.drain(..w.splashes.len() - MAX_SPLASHES_LOW);
-        w.emit_geometry(&cl, 0, &view, 0, PicId(0), &mut low);
+        w.emit_geometry(&cl, 0, &view, 0.0, 0, PicId(0), &mut low);
         assert_eq!(low.2.len(), 1);
         assert!(!low.2[0].gel);
         assert_eq!(low.2[0].num_indices, (5 * SEGMENTS_LOW as u32 + 5 * DROPS_LOW as u32 + MAX_SPLASHES_LOW as u32) * 6);

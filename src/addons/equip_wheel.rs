@@ -123,11 +123,8 @@ impl EquipWheel {
             )
         };
         if pad {
-            let items = [
-                (K_LTHUMB, "/"),
-                (K_RTHUMB, "Select"),
-                (key, "Release to toggle"),
-            ];
+            // one line: the catalog test finds hint texts on lines with `(K_`
+            let items = [(K_LTHUMB, "/"), (K_RTHUMB, "Select"), (key, "Release to toggle")];
             let w = g.hints(c, 0.0, 0.0, &items, false);
             back(c, w);
             g.hints_centered(c, cx, hint_y, &items);
