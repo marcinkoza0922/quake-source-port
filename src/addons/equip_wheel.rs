@@ -60,7 +60,13 @@ impl EquipWheel {
         let n = Equip::ALL.len();
         let (cx, cy) = ((c.vw() / 2.0).floor(), (c.vh() / 2.0).floor());
         let (r, d) = (56.0, 42.0);
-        g.disc(c, cx - r - d / 2.0 - 6.0, cy - r - d / 2.0 - 6.0, 2.0 * r + d + 12.0, [0.0, 0.0, 0.0, 0.45]);
+        g.disc(
+            c,
+            cx - r - d / 2.0 - 6.0,
+            cy - r - d / 2.0 - 6.0,
+            2.0 * r + d + 12.0,
+            [0.0, 0.0, 0.0, 0.45],
+        );
         for (i, e) in Equip::ALL.iter().enumerate() {
             let a = slot_angle(i, n);
             let (x, y) = ((cx + r * a.sin()).floor(), (cy - r * a.cos()).floor());
@@ -76,22 +82,52 @@ impl EquipWheel {
             g.disc(c, x - d / 2.0, y - d / 2.0, d, bg);
             let s = e.short();
             c.ptext(x - c.ptext_w(s) / 2.0, y - 9.0, s, crate::draw::WHITE);
-            let state = if on { qcore::t!("ON") } else { qcore::t!("OFF") };
-            let tint = if on { [0.5, 1.0, 0.4, 1.0] } else { [0.6, 0.6, 0.6, 1.0] };
+            let state = if on {
+                qcore::t!("ON")
+            } else {
+                qcore::t!("OFF")
+            };
+            let tint = if on {
+                [0.5, 1.0, 0.4, 1.0]
+            } else {
+                [0.6, 0.6, 0.6, 1.0]
+            };
             c.ptext(x - c.ptext_w(state) / 2.0, y + 2.0, state, tint);
         }
         if let Some(i) = self.sel {
             let e = Equip::ALL[i];
-            let s = if eq.is_on(e) { qcore::tr!("{} (turn off)", qcore::lang::tr(e.name())) } else { qcore::tr!("{} (turn on)", qcore::lang::tr(e.name())) };
+            let s = if eq.is_on(e) {
+                qcore::tr!("{} (turn off)", qcore::lang::tr(e.name()))
+            } else {
+                qcore::tr!("{} (turn on)", qcore::lang::tr(e.name()))
+            };
             let y = cy - r - d / 2.0 - 16.0;
             let w = c.ptext_w(&s);
-            c.fill(cx - w / 2.0 - 4.0, y - 2.0, w + 8.0, 12.0, [0.0, 0.0, 0.0, 0.6]);
+            c.fill(
+                cx - w / 2.0 - 4.0,
+                y - 2.0,
+                w + 8.0,
+                12.0,
+                [0.0, 0.0, 0.0, 0.6],
+            );
             crate::menu::gold(c, cx - w / 2.0, y, &s);
         }
         let hint_y = cy + r + d / 2.0 + 8.0;
-        let back = |c: &mut Canvas, w: f32| c.fill(cx - w / 2.0 - 6.0, hint_y - 3.0, w + 12.0, 16.0, [0.0, 0.0, 0.0, 0.7]);
+        let back = |c: &mut Canvas, w: f32| {
+            c.fill(
+                cx - w / 2.0 - 6.0,
+                hint_y - 3.0,
+                w + 12.0,
+                16.0,
+                [0.0, 0.0, 0.0, 0.7],
+            )
+        };
         if pad {
-            let items = [(K_LTHUMB, "/"), (K_RTHUMB, "Select"), (key, "Release to toggle")];
+            let items = [
+                (K_LTHUMB, "/"),
+                (K_RTHUMB, "Select"),
+                (key, "Release to toggle"),
+            ];
             let w = g.hints(c, 0.0, 0.0, &items, false);
             back(c, w);
             g.hints_centered(c, cx, hint_y, &items);
