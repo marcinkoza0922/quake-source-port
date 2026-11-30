@@ -134,7 +134,7 @@ fn live_install() {
         let res = install(r, &zip, &base, &base, &[]);
         eprintln!("{stem}: {res:?}");
     }
-    assert!(qui::mods::is_game_dir(&base.join("002blue")));
+    assert!(qcore::fs::zip_games(&base).iter().any(|z| z.dir == "002blue"));
     let m = qui::mods::scan(&base);
     assert!(m.iter().any(|m| m.dir == "002blue" && m.title == "Blue Is The Darkest Shade"), "{m:?}");
     let _ = std::fs::remove_dir_all(&base);
@@ -167,10 +167,12 @@ fn a_mod_that_needs_quoth_gets_it_as_base() {
     assert!(!mods.exists());
     r.sha = qcore::sha256::hex(&mut std::fs::File::open(&zip).unwrap()).unwrap();
     assert_eq!(install(&r, &zip, &mods, &base, &[]).unwrap(), "bluemonday");
-    // Installs into the user mods root, leaving basedir untouched.
-    assert!(!base.join("bluemonday").exists());
-    let info = std::fs::read_to_string(mods.join("bluemonday/modinfo.txt")).unwrap();
+    // Installs into the user mods root as a zip, leaving basedir untouched.
+    assert!(!base.join("bluemonday").exists() && !mods.join("bluemonday").exists());
+    let z = qcore::fs::Pack::load_pk3(&mods.join("bluemonday.zip")).unwrap();
+    let info = String::from_utf8(z.read("modinfo.txt").unwrap()).unwrap();
     assert!(info.contains("base quoth"), "{info}");
+    assert_eq!(z.read("progs.dat").as_deref(), Some(&b"progs"[..]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -235,7 +237,17 @@ fn dependency_names_installed_base() {
     assert_eq!(dep_base(&d(&["mymap_v2"]), &inst, "mymap"), None);
 }
 
-/// A release can add maps to a mod, but not take one over, nor id1.
+/// `(name, data, deflate)` entries as a zip.
+fn zip_bytes(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    let mut w = qcore::fs::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (n, d, c) in files {
+        w.add_bytes(n, d, *c).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+/// A release can add maps for a mod, but never changes it, nor id1: its
+/// files go into a zip of its own that runs on the mod.
 #[test]
 fn a_release_leaves_other_game_dirs_alone() {
     let dir = std::env::temp_dir().join(format!("qsp-qd-conflict-{}", std::process::id()));
@@ -252,31 +264,80 @@ fn a_release_leaves_other_game_dirs_alone() {
         r.sha = qcore::sha256::hex(&mut std::fs::File::open(&zip).unwrap()).unwrap();
         install(&r, &zip, &mods, &base, &names(ours))
     };
-    for (file, stem) in [
-        ("ad/progs.dat", "evil"),
-        ("ad/autoexec.cfg", "evil"),
-        ("ad/quake.rc", "evil"),
-        ("ad/maps/old.bsp", "evil"),
-        ("id1/autoexec.cfg", "id1"),
-        ("maps/start.bsp", "id1"),
-    ] {
+    let read = |zip: &str, f: &str| qcore::fs::Pack::load_pk3(&mods.join(zip)).and_then(|p| p.read(f));
+    for (file, stem) in [("id1/autoexec.cfg", "id1"), ("maps/start.bsp", "id1")] {
         let r = go(file, b"evil", stem, &["ad", "id1"]);
         assert!(r.as_ref().is_err_and(|e| e.contains("already installed")), "{file}: {r:?}");
-        assert!(!mods.join(file).exists(), "{file}");
     }
-    assert!(!mods.join("id1").exists() && !mods.join("ad").exists());
-    // a new map, and the same one again
-    for _ in 0..2 {
-        go("ad/maps/new.bsp", b"new", "newmap", &[]).unwrap();
-        assert_eq!(std::fs::read(mods.join("ad/maps/new.bsp")).unwrap(), b"new");
-    }
-    // its own mod can be updated, one put there by hand can't
+    assert_eq!(go("ad/progs.dat", b"evil", "evil", &["ad"]).unwrap(), "evil");
+    assert_eq!(read("evil.zip", "progs.dat").as_deref(), Some(&b"evil"[..]));
+    assert!(String::from_utf8(read("evil.zip", "modinfo.txt").unwrap()).unwrap().contains("base ad"));
+    assert_eq!(std::fs::read(base.join("ad/progs.dat")).unwrap(), b"ad");
+    // a new map, and the same release again
+    assert_eq!(go("ad/maps/new.bsp", b"new", "newmap", &[]).unwrap(), "newmap");
+    assert!(go("ad/maps/new.bsp", b"new2", "newmap", &[]).is_err(), "not ours");
+    go("ad/maps/new.bsp", b"new2", "newmap", &["newmap"]).unwrap();
+    assert_eq!(read("newmap.zip", "maps/new.bsp").as_deref(), Some(&b"new2"[..]));
+    assert!(!mods.join("id1").exists() && !mods.join("ad").exists() && !mods.join("ad.zip").exists());
+    // its own mod is updated in its zip; one put there by others gets a
+    // dir of its own on top
     go("fresh/progs.dat", b"1", "fresh_v1", &[]).unwrap();
-    assert!(go("fresh/progs.dat", b"2", "fresh_v2", &[]).is_err());
-    go("fresh/progs.dat", b"2", "fresh_v2", &["fresh"]).unwrap();
-    assert_eq!(std::fs::read(mods.join("fresh/progs.dat")).unwrap(), b"2");
+    std::fs::write(&zip, zip_bytes(&[("fresh/progs.dat", b"2", false), ("fresh/maps/b.bsp", b"b", true)])).unwrap();
+    let mut r = release(r#"{"sha256":"x","urls":["u/fresh_v2.zip"],"tags":[],"install":{"extract":"{base}/"}}"#);
+    r.sha = qcore::sha256::hex(&mut std::fs::File::open(&zip).unwrap()).unwrap();
+    assert_eq!(install(&r, &zip, &mods, &base, &names(&["fresh"])).unwrap(), "fresh");
+    assert_eq!(read("fresh.zip", "progs.dat").as_deref(), Some(&b"2"[..]));
+    assert_eq!(read("fresh.zip", "maps/b.bsp").as_deref(), Some(&b"b"[..]));
+    assert_eq!(go("fresh/maps/c.bsp", b"c", "fresh_maps", &[]).unwrap(), "fresh_maps");
+    assert!(String::from_utf8(read("fresh_maps.zip", "modinfo.txt").unwrap()).unwrap().contains("base fresh"));
+    // a dir an older version unpacked is still updated in place
+    std::fs::create_dir_all(mods.join("old/maps")).unwrap();
+    go("old/maps/o.bsp", b"o", "old_v2", &["old"]).unwrap();
+    assert_eq!(std::fs::read(mods.join("old/maps/o.bsp")).unwrap(), b"o");
     let left: Vec<_> = std::fs::read_dir(&mods).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with('.')).collect();
     assert!(left.is_empty(), "{left:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Loose maps (made for `id1/maps/`) are repacked into the game dir layout,
+/// compressed entries copied as they are and paks stored so they mount in
+/// place.
+#[test]
+fn a_release_is_repacked_into_a_game_dir_zip() {
+    let dir = std::env::temp_dir().join(format!("qsp-qd-repack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (base, mods) = (dir.join("base"), dir.join("mods"));
+    std::fs::create_dir_all(base.join("id1")).unwrap();
+    // a pak holding one 4-byte file
+    let mut pak = b"PACK".to_vec();
+    pak.extend(16i32.to_le_bytes());
+    pak.extend(64i32.to_le_bytes());
+    pak.extend(b"lump");
+    let mut ent = [0u8; 64];
+    ent[..9].copy_from_slice(b"gfx/x.lmp");
+    ent[56..60].copy_from_slice(&12i32.to_le_bytes());
+    ent[60..64].copy_from_slice(&4i32.to_le_bytes());
+    pak.extend(ent);
+    let map = b"bsp ".repeat(2000);
+    let zip = dir.join("dl.zip");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&zip, zip_bytes(&[("cotd.bsp", &map, true), ("cotd.txt", b"readme", true), ("pak0.pak", &pak, true)])).unwrap();
+    let mut r = release(r#"{"sha256":"x","urls":["u/cotdq1sp.zip"],"tags":["title=Cathedral of the Doubt"],"install":{"extract":"{base}/"}}"#);
+    r.sha = qcore::sha256::hex(&mut std::fs::File::open(&zip).unwrap()).unwrap();
+    assert_eq!(install(&r, &zip, &mods, &base, &[]).unwrap(), "cotdq1sp");
+    let out = qcore::fs::Pack::load_pk3(&mods.join("cotdq1sp.zip")).unwrap();
+    assert_eq!(out.meta("maps/cotd.bsp").map(|m| m.0), Some(8), "copied compressed");
+    assert_eq!(out.meta("pak0.pak").map(|m| m.0), Some(0), "paks are stored");
+    assert_eq!(out.read("cotd.txt").as_deref(), Some(&b"readme"[..]));
+    let mut fs = qcore::fs::Fs::new(&base);
+    fs.add_mod_root(&mods);
+    fs.add_game_dir("id1");
+    assert!(fs.add_game_dir("cotdq1sp"));
+    assert_eq!(fs.open("maps/cotd.bsp").as_deref(), Some(&map[..]));
+    assert_eq!(fs.open("gfx/x.lmp").as_deref(), Some(&b"lump"[..]), "the pak mounts inside the zip");
+    let m = qui::mods::scan_roots(&[&base, &mods]);
+    let e = m.iter().find(|m| m.dir == "cotdq1sp").expect("listed");
+    assert_eq!(e.title, "Cathedral of the Doubt");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

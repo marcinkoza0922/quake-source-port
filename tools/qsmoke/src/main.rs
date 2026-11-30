@@ -113,6 +113,16 @@ fn mod_info(basedir: &Path, game: &str) -> qui::mods::ModInfo {
     })
 }
 
+/// The engine's zip cache for the default user data dir
+/// (`$XDG_DATA_HOME/quake-source-port/zipcache`), so maps inside paks
+/// compressed in a zipped mod are listed and unpacked only once.
+fn zip_cache() -> Option<std::path::PathBuf> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))?;
+    Some(data.join("quake-source-port/zipcache"))
+}
+
 fn mount(basedir: &Path, game: &str) -> Fs {
     let mut fs = Fs::new(basedir);
     fs.add_game_dir("id1");
@@ -141,14 +151,9 @@ fn maps_of(basedir: &Path, game: &str) -> Vec<String> {
         .collect()
 }
 
+/// Installed game dirs, folders and zips alike (`qui::mods::scan`).
 fn games(basedir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(basedir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .collect();
+    let mut out: Vec<String> = qui::mods::scan(basedir).into_iter().map(|m| m.dir).collect();
     out.sort();
     out
 }
@@ -299,6 +304,7 @@ fn write_reports(out: &Path, results: &[MapResult]) -> std::io::Result<()> {
 
 fn main() {
     let o = parse_args();
+    qcore::fs::set_cache_dir(zip_cache());
     if !o.basedir.join("id1").is_dir() {
         eprintln!("qsmoke: no id1 in {}", o.basedir.display());
         std::process::exit(2);

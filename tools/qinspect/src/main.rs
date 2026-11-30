@@ -3,8 +3,10 @@
 //! `qinspect bsp|mdl|pak ..`  format summaries and dumps (formats.rs)
 //! `qinspect progs ..`      QuakeC disassembler and summary (progs.rs)
 //! `qinspect [portals] FILE..` renderer-matched teleporter sheets (portals.rs)
+//! `qinspect modtime ..`    Map Packs scan / Level Select / map read timings (modtime.rs)
 
 mod formats;
+mod modtime;
 mod portals;
 mod progs;
 
@@ -20,11 +22,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("-h" | "--help") | None => {
-            println!("usage: qinspect <bsp|mdl|pak|progs|portals> ...");
+            println!("usage: qinspect <bsp|mdl|pak|progs|portals|modtime> ...");
             Ok(())
         }
         Some(kind @ ("bsp" | "mdl" | "pak")) => formats::run(kind, &args[1..]),
         Some("progs") => progs::run(&args),
+        Some("modtime") => modtime::run(&args[1..]),
         Some("portals") => portals::run(&args[1..]),
         _ => portals::run(&args),
     };
