@@ -1,3 +1,4 @@
+use super::zip_prep;
 use super::*;
 
 impl Host {
@@ -40,6 +41,11 @@ impl Host {
         // command line with the shell (`Origin::User`).
         if let Some(bad) = [Some(info.dir.as_str()), info.base.dir(), map].into_iter().flatten().find(|v| !plain_launch_value(v)) {
             self.con.print(&format!("game: bad name \"{bad}\"\n"));
+            return;
+        }
+        // a zipped pack's compressed paks are unpacked first, with a progress bar
+        let then = zip_prep::Then::Game(info.dir.clone(), map.map(str::to_string));
+        if self.zip_prep_pending(&then) || self.start_zip_prep(&info.title, &info.game_dirs(), then) {
             return;
         }
         let mut args = relaunch_args(&self.cmdline);
@@ -112,6 +118,12 @@ impl Host {
 
     /// Fills the mod menu's map page for one mod (`_modmaps <dir>`).
     pub(super) fn scan_mod_maps(&mut self, dir: &str) {
+        // a zipped pack is read on a thread, with a progress bar
+        let title = self.menu.mods.mods.iter().find(|m| m.dir.eq_ignore_ascii_case(dir)).map_or_else(|| dir.to_string(), |m| m.title.clone());
+        if self.start_zip_prep(&title, &[dir.to_string()], zip_prep::Then::Maps(dir.to_string())) {
+            self.menu.mods.maps_loading = true;
+            return;
+        }
         let mods_dir = crate::user_mods_dir();
         let maps = qui::mods::maps_roots(&[&self.fs_snapshot.0, &mods_dir], dir);
         let stats = qui::stats::Stats::load(&crate::user_dir(dir));

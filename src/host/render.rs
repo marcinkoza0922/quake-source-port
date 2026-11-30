@@ -488,6 +488,7 @@ impl Host {
         if view.is_some() {
             self.draw_mapper_stats(&mut c, mapper);
         }
+        self.draw_zip_prep(&mut c);
         let mut styles = [0i32; qnet::protocol::MAX_LIGHTSTYLES];
         for (i, slot) in styles.iter_mut().enumerate() {
             *slot = self.cl.lightstyle_value(i);

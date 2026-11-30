@@ -185,17 +185,7 @@ impl Fs {
     /// paks in order, then its pk3s by name.
     pub(super) fn mount_zip(&mut self, game: usize, z: &ZipGame) {
         let Some(pack) = z.pack() else { return };
-        let mut paks: Vec<String> = Vec::new();
-        for i in 0.. {
-            let n = format!("pak{i}.pak");
-            if !pack.contains(&n) {
-                break;
-            }
-            paks.push(n);
-        }
-        let mut pk3s: Vec<String> = pack.names().iter().filter(|n| !n.contains('/') && n.ends_with(".pk3")).cloned().collect();
-        pk3s.sort();
-        let nested: Vec<(String, bool)> = paks.into_iter().map(|n| (n, true)).chain(pk3s.into_iter().map(|n| (n, false))).collect();
+        let nested = nested_names(&pack);
         let opened: Vec<Pack> = nested.iter().filter_map(|(n, pak)| self.nested_pack(&pack, z, n, *pak)).collect();
         self.paths.push(SearchPath { game, is_user_dir: false, source: Source::Pack(pack) });
         for p in opened {
@@ -215,22 +205,78 @@ impl Fs {
             crate::warnln!("{}: {name} is compressed inside the zip; skipped", z.path.display());
             return None;
         };
-        let path = unpack_nested(outer, z, name, &cache)?;
+        let path = unpack_nested(outer, z, name, &cache, &mut |_| {})?;
         let len = vfs::open_read(&path).ok()?.seek(SeekFrom::End(0)).ok()?;
         load(&path, 0, len)
     }
 }
 
-/// `<cache>/nested/<dir>-<len>-<time>/<name>`, unpacked once; older copies
-/// for the same zip are removed.
-fn unpack_nested(outer: &Pack, z: &ZipGame, name: &str, cache: &Path) -> Option<PathBuf> {
+/// The zip's paks in mount order, then its pk3s by name: (name, is a pak).
+fn nested_names(pack: &Pack) -> Vec<(String, bool)> {
+    let mut v: Vec<(String, bool)> = (0..).map(|i| format!("pak{i}.pak")).take_while(|n| pack.contains(n)).map(|n| (n, true)).collect();
+    let mut pk3s: Vec<String> = pack.names().iter().filter(|n| !n.contains('/') && n.ends_with(".pk3")).cloned().collect();
+    pk3s.sort();
+    v.extend(pk3s.into_iter().map(|n| (n, false)));
+    v
+}
+
+/// Where a compressed pak of the zip is unpacked to.
+fn nested_path(z: &ZipGame, name: &str, cache: &Path) -> Option<(PathBuf, String, PathBuf)> {
     let len = vfs::open_read(&z.path).ok()?.seek(SeekFrom::End(0)).ok()?;
     let time = vfs::modified(&z.path).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let stem: String = z.path.file_stem()?.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || "_.".contains(c) { c } else { '_' }).collect();
+    let dir = cache.join("nested").join(format!("{stem}-{len}-{time}"));
+    Some((dir.join(name), stem, dir))
+}
+
+fn unpacked(outer: &Pack, name: &str, out: &Path) -> bool {
+    outer.size(name).is_some_and(|s| vfs::open_read(out).ok().and_then(|mut f| f.seek(SeekFrom::End(0)).ok()) == Some(s))
+}
+
+/// A compressed pak inside a zip game dir that isn't unpacked yet.
+#[derive(Clone, Debug)]
+pub struct PendingPak {
+    pub zip: ZipGame,
+    pub name: String,
+    /// Unpacked size in bytes.
+    pub size: u64,
+}
+
+impl PendingPak {
+    /// Unpacks it into the cache, calling `progress` with the bytes written
+    /// so far. False when it couldn't be.
+    pub fn unpack(&self, progress: &mut dyn FnMut(u64)) -> bool {
+        let (Some(cache), Some(pack)) = (cache_dir(), self.zip.pack()) else { return false };
+        unpack_nested(&pack, &self.zip, &self.name, &cache, progress).is_some()
+    }
+}
+
+/// Compressed paks that mounting game dir `dir` from `roots` would have to
+/// unpack first (none without a cache dir: they would be skipped).
+pub fn pending_paks(roots: &[&Path], dir: &str) -> Vec<PendingPak> {
+    let Some(cache) = cache_dir() else { return Vec::new() };
+    let mut out = Vec::new();
+    for z in roots.iter().flat_map(|r| zip_games(r)).filter(|z| z.dir.eq_ignore_ascii_case(dir)) {
+        let Some(pack) = z.pack() else { continue };
+        for (name, _) in nested_names(&pack) {
+            if pack.stored_span(&name).is_some() {
+                continue;
+            }
+            let Some((path, _, _)) = nested_path(&z, &name, &cache) else { continue };
+            if !unpacked(&pack, &name, &path) {
+                out.push(PendingPak { zip: z.clone(), size: pack.size(&name).unwrap_or(0), name });
+            }
+        }
+    }
+    out
+}
+
+/// `<cache>/nested/<dir>-<len>-<time>/<name>`, unpacked once; older copies
+/// for the same zip are removed.
+fn unpack_nested(outer: &Pack, z: &ZipGame, name: &str, cache: &Path, progress: &mut dyn FnMut(u64)) -> Option<PathBuf> {
+    let (out, stem, dir) = nested_path(z, name, cache)?;
     let root = cache.join("nested");
-    let dir = root.join(format!("{stem}-{len}-{time}"));
-    let out = dir.join(name);
-    if outer.size(name).is_some_and(|s| vfs::open_read(&out).ok().and_then(|mut f| f.seek(SeekFrom::End(0)).ok()) == Some(s)) {
+    if unpacked(outer, name, &out) {
         return Some(out);
     }
     for e in vfs::read_dir(&root).into_iter().flatten() {
@@ -241,6 +287,14 @@ fn unpack_nested(outer: &Pack, z: &ZipGame, name: &str, cache: &Path) -> Option<
         }
     }
     std::fs::create_dir_all(&dir).ok()?;
+    // temp files of an unpack cut short (the game quit) an hour ago or more
+    for e in vfs::read_dir(&dir).into_iter().flatten() {
+        let n = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let old = vfs::modified(&e.path).ok().and_then(|t| crate::time::SystemTime::now().duration_since(t).ok()).is_some_and(|d| d.as_secs() > 3600);
+        if n.starts_with('.') && n.contains(".part-") && old {
+            let _ = std::fs::remove_file(&e.path);
+        }
+    }
     crate::warnln!("unpacking {name} from {} (once)", z.path.display());
     // own temp file per process and thread: several engines (qsmoke -j) may
     // unpack the same pak at once, and the last rename wins
@@ -248,9 +302,11 @@ fn unpack_nested(outer: &Pack, z: &ZipGame, name: &str, cache: &Path) -> Option<
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{name}.part-{}-{n}", std::process::id()));
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).ok()?);
-    let mut ok = true;
+    let (mut ok, mut done) = (true, 0u64);
     outer.stream(name, &mut |chunk| {
         ok = std::io::Write::write_all(&mut f, chunk).is_ok();
+        done += chunk.len() as u64;
+        progress(done);
         ok
     })?;
     ok &= std::io::Write::flush(&mut f).is_ok();
