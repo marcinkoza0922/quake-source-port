@@ -8,10 +8,14 @@
 //! mod's readme are shown as a blurb. A map pack without progs or modinfo
 //! `base` whose readme names an installed mod ("Mod Needed : Arcane
 //! Dimension 1.7") is mounted on that mod.
+//!
+//! A zip in a root is a game dir too (`qcore::fs::zip_games`): its readme
+//! and modinfo are read from inside it, and a zip of maps in another mod's
+//! folder (`ad/maps/`) runs on that mod when it is installed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use qcore::fs::Fs;
+use qcore::fs::{Fs, Pack, ZipGame};
 
 /// Game a mod builds on, mounted below it: a mission pack (`-hipnotic`) or
 /// any other game dir (`-game ad -game mymap`, as ironwail and vkQuake stack
@@ -129,24 +133,86 @@ pub fn is_game_dir(path: &Path) -> bool {
     })
 }
 
+/// One copy of a game dir: a folder, or a zip ([`qcore::fs::ZipGame`]).
+enum Src {
+    Dir(PathBuf),
+    Zip(ZipGame, Box<Pack>),
+}
+
+impl Src {
+    /// Top-level file names (lowercased for a zip).
+    fn top_files(&self) -> Vec<String> {
+        match self {
+            Src::Dir(d) => qcore::vfs::read_dir(d)
+                .into_iter()
+                .flatten()
+                .filter(|e| !e.is_dir)
+                .filter_map(|e| Some(e.path.file_name()?.to_string_lossy().into_owned()))
+                .collect(),
+            Src::Zip(_, p) => p.names().iter().filter(|n| !n.contains('/')).cloned().collect(),
+        }
+    }
+
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        match self {
+            Src::Dir(d) => qcore::vfs::read(&d.join(name)).ok(),
+            Src::Zip(_, p) => p.read(name),
+        }
+    }
+
+    /// True when it has its own game code: a progs.dat, or a pak that holds
+    /// one (a pak compressed inside a zip is taken to: unpacking it to look
+    /// would stall the menu).
+    fn has_progs(&self) -> bool {
+        let (root, dir) = match self {
+            Src::Dir(d) => (d.parent().unwrap_or(d), d.file_name().and_then(|d| d.to_str()).unwrap_or_default()),
+            Src::Zip(z, p) => {
+                if p.names().iter().any(|n| !n.contains('/') && n.ends_with(".pak") && p.stored_span(n).is_none()) {
+                    return true;
+                }
+                (z.path.parent().unwrap_or(&z.path), z.dir.as_str())
+            }
+        };
+        let mut fs = Fs::new(root);
+        fs.set_extract_nested(false);
+        fs.add_game_dir(dir) && ["progs.dat", "qwprogs.dat", "csprogs.dat"].iter().any(|f| fs.exists(f))
+    }
+}
+
 /// All mods under `basedir`: id1 first, then by title.
 pub fn scan(basedir: &Path) -> Vec<ModInfo> {
     scan_roots(&[basedir])
 }
 
+/// Game dirs in one root: folders with game data, then zips that are game
+/// dirs (by file name).
+fn sources(root: &Path) -> Vec<(String, Src)> {
+    let mut v: Vec<(String, Src)> = qcore::vfs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.is_dir && is_game_dir(&e.path))
+        .filter_map(|e| Some((e.path.file_name()?.to_str()?.to_string(), Src::Dir(e.path))))
+        .collect();
+    v.extend(qcore::fs::zip_games(root).into_iter().filter_map(|z| {
+        let p = z.pack()?;
+        Some((z.dir.clone(), Src::Zip(z, Box::new(p))))
+    }));
+    v
+}
+
 /// All mods across `roots` (e.g. `basedir` and `<user data>/mods`): id1 first,
-/// then by title. A dir present in more than one root is merged into one entry.
+/// then by title. A dir present in more than one root, or as both a folder
+/// and a zip, is merged into one entry.
 pub fn scan_roots(roots: &[&Path]) -> Vec<ModInfo> {
     let mut out: Vec<ModInfo> = Vec::new();
-    let mut paths: Vec<Vec<std::path::PathBuf>> = Vec::new();
+    let mut paths: Vec<Vec<Src>> = Vec::new();
     for root in roots {
-        for e in qcore::vfs::read_dir(root).into_iter().flatten().filter(|e| e.is_dir && is_game_dir(&e.path)) {
-            let Some(d) = e.path.file_name().and_then(|n| n.to_str()) else { continue };
-            if let Some(idx) = out.iter().position(|m| m.dir.eq_ignore_ascii_case(d)) {
-                paths[idx].push(e.path);
+        for (d, src) in sources(root) {
+            if let Some(idx) = out.iter().position(|m| m.dir.eq_ignore_ascii_case(&d)) {
+                paths[idx].push(src);
             } else {
-                out.push(info(&e.path, d));
-                paths.push(vec![e.path]);
+                out.push(info(&src, &d));
+                paths.push(vec![src]);
             }
         }
     }
@@ -159,16 +225,22 @@ pub fn scan_roots(roots: &[&Path]) -> Vec<ModInfo> {
             m.base = Base::Id;
         }
     }
-    // map packs for another mod (no progs, no modinfo base)
+    // map packs for another mod (no progs, no modinfo base): a zip whose
+    // maps sit in that mod's folder, else the readme's "Mod Needed"
     let found: Vec<Option<Base>> = out
         .iter()
         .zip(&paths)
         .map(|(m, ps)| {
-            if m.base != Base::Id || ps.iter().any(|p| has_progs(p)) {
+            if m.base != Base::Id || ps.iter().any(Src::has_progs) {
                 return None;
             }
-            let need = ps.iter().flat_map(|p| text_files(p)).find_map(|t| needed_mod(&t))?;
-            needed_dir(&need, &out, &m.dir).map(|d| Base::from_name(&d).unwrap_or(Base::Mod(d)))
+            let hint = ps.iter().find_map(|p| match p {
+                Src::Zip(z, _) => z.base_hint.clone().filter(|h| !h.eq_ignore_ascii_case(&m.dir) && dirs.contains(&h.to_ascii_lowercase())),
+                Src::Dir(_) => None,
+            });
+            let need = || ps.iter().flat_map(text_files).find_map(|t| needed_mod(&t)).and_then(|n| needed_dir(&n, &out, &m.dir));
+            let d = hint.and_then(|h| out.iter().find(|o| o.dir.eq_ignore_ascii_case(&h)).map(|o| o.dir.clone())).or_else(need)?;
+            Some(Base::from_name(&d).unwrap_or(Base::Mod(d)))
         })
         .collect();
     for (m, b) in out.iter_mut().zip(found) {
@@ -180,28 +252,19 @@ pub fn scan_roots(roots: &[&Path]) -> Vec<ModInfo> {
     out
 }
 
-/// True when the dir has its own game code: a progs.dat, or a pak that
-/// holds one.
-fn has_progs(path: &Path) -> bool {
-    let mut fs = Fs::new(path.parent().unwrap_or(path));
-    let Some(dir) = path.file_name().and_then(|d| d.to_str()) else { return false };
-    fs.add_game_dir(dir) && ["progs.dat", "qwprogs.dat", "csprogs.dat"].iter().any(|f| fs.exists(f))
-}
-
 /// Every top-level `.txt` in the dir (map packs name their readme after
 /// the map: `ad_heresp1.txt`), readmes first.
-fn text_files(path: &Path) -> Vec<String> {
-    let Ok(rd) = qcore::vfs::read_dir(path) else { return Vec::new() };
-    let mut files: Vec<(bool, std::path::PathBuf)> = rd
+fn text_files(src: &Src) -> Vec<String> {
+    let mut files: Vec<(bool, String)> = src
+        .top_files()
         .into_iter()
-        .filter(|e| !e.is_dir)
-        .filter_map(|e| {
-            let n = e.path.file_name()?.to_string_lossy().to_ascii_lowercase();
-            n.ends_with(".txt").then(|| (!n.contains("readme"), e.path))
+        .filter_map(|n| {
+            let l = n.to_ascii_lowercase();
+            l.ends_with(".txt").then(|| (!l.contains("readme"), n))
         })
         .collect();
     files.sort();
-    files.iter().filter_map(|(_, p)| qcore::vfs::read(p).ok()).map(|d| String::from_utf8_lossy(&d).into_owned()).collect()
+    files.iter().filter_map(|(_, n)| src.read(n)).map(|d| String::from_utf8_lossy(&d).into_owned()).collect()
 }
 
 /// The value of a readme's "Mod Needed :" / "Requires :" line, if any.
@@ -236,14 +299,15 @@ fn needed_dir(need: &str, mods: &[ModInfo], own: &str) -> Option<String> {
         .map(|m| m.dir.clone())
 }
 
-fn info(path: &Path, dir: &str) -> ModInfo {
+fn info(src: &Src, dir: &str) -> ModInfo {
     let mut m = ModInfo {
         dir: dir.to_string(),
         title: KNOWN.iter().find(|k| k.0.eq_ignore_ascii_case(dir)).map_or_else(|| dir.to_string(), |k| k.1.to_string()),
         base: Base::from_name(dir).unwrap_or(Base::Id),
         blurb: Vec::new(),
     };
-    if let Ok(t) = qcore::vfs::read(&path.join("modinfo.txt")) {
+    let modinfo = src.top_files().into_iter().find(|n| n.eq_ignore_ascii_case("modinfo.txt"));
+    if let Some(t) = modinfo.and_then(|n| src.read(&n)) {
         for line in String::from_utf8_lossy(&t).lines() {
             let line = line.trim();
             let (k, v) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -257,7 +321,7 @@ fn info(path: &Path, dir: &str) -> ModInfo {
         }
     }
     if m.blurb.is_empty()
-        && let Some(r) = readme(path, dir)
+        && let Some(r) = readme(src, dir)
     {
         m.blurb = blurb(&r, 6);
     }
@@ -269,27 +333,27 @@ fn info(path: &Path, dir: &str) -> ModInfo {
 
 /// The mod's readme: a `.txt`/`.md` whose name says readme, else one named
 /// after the mod, else none (changelogs and credits are no use as a blurb).
-fn readme(path: &Path, dir: &str) -> Option<String> {
-    let mut files: Vec<(u8, std::path::PathBuf)> = qcore::vfs::read_dir(path)
-        .ok()?
+fn readme(src: &Src, dir: &str) -> Option<String> {
+    let mut files: Vec<(u8, String)> = src
+        .top_files()
         .into_iter()
-        .filter_map(|e| {
-            let n = e.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_ascii_lowercase());
-            if !(n.ends_with(".txt") || n.ends_with(".md")) {
+        .filter_map(|n| {
+            let l = n.to_ascii_lowercase();
+            if !(l.ends_with(".txt") || l.ends_with(".md")) {
                 return None;
             }
-            let rank = if n.contains("readme") {
+            let rank = if l.contains("readme") {
                 0
-            } else if n.starts_with(&dir.to_ascii_lowercase()) {
+            } else if l.starts_with(&dir.to_ascii_lowercase()) {
                 1
             } else {
                 return None;
             };
-            Some((rank, e.path))
+            Some((rank, n))
         })
         .collect();
     files.sort();
-    let data = qcore::vfs::read(&files.first()?.1).ok()?;
+    let data = src.read(&files.first()?.1)?;
     Some(String::from_utf8_lossy(&data).into_owned())
 }
 
@@ -305,154 +369,8 @@ fn blurb(text: &str, n: usize) -> Vec<String> {
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MapInfo {
-    /// Name for the `map` command (no `maps/` or `.bsp`).
-    pub name: String,
-    /// worldspawn `message`, cleaned.
-    pub title: String,
-}
-
-/// Playable maps the mod itself ships (not inherited from id1 or a base
-/// pack): a map is playable when it has an `info_player_*` entity. `start`
-/// comes first, then by name.
-pub fn maps(basedir: &Path, dir: &str) -> Vec<MapInfo> {
-    maps_roots(&[basedir], dir)
-}
-
-/// Playable maps shipped by `dir` across `roots` (e.g. `basedir` + user `mods/`).
-pub fn maps_roots(roots: &[&Path], dir: &str) -> Vec<MapInfo> {
-    let Some((&first, rest)) = roots.split_first() else { return Vec::new() };
-    let mut fs = Fs::new(first);
-    for r in rest {
-        fs.add_mod_root(r);
-    }
-    if !fs.add_game_dir(dir) {
-        return Vec::new();
-    }
-    let mut out: Vec<MapInfo> = fs
-        .list("maps/", ".bsp")
-        .into_iter()
-        .filter_map(|p| {
-            let name = p.get(5..p.len() - 4)?.to_ascii_lowercase();
-            if name.contains('/') || name.starts_with("b_") {
-                return None;
-            }
-            let data = fs.open(&p)?;
-            let ents = qformats::entities::parse_entities(&entity_lump(&data)?).ok()?;
-            if !ents.iter().any(|e| e.classname().is_some_and(|c| c.starts_with("info_player_"))) {
-                return None;
-            }
-            let title = ents.first().and_then(|w| w.get("message")).map(clean_message).unwrap_or_default();
-            Some(MapInfo { name, title })
-        })
-        .collect();
-    out.sort_by(|a, b| (a.name != "start", &a.name).cmp(&(b.name != "start", &b.name)));
-    out
-}
-
-/// The entity lump text of a BSP29 / BSP2 / Quake64 file (lump 0 in all).
-/// Not always UTF-8 (Quake charset bytes), so converted lossily.
-pub fn entity_lump(data: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
-    let rd = |o: usize| data.get(o..o + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let (ofs, len) = (usize::try_from(rd(4)?).ok()?, usize::try_from(rd(8)?).ok()?);
-    let lump = data.get(ofs..ofs.checked_add(len)?)?;
-    let end = lump.iter().position(|&b| b == 0).unwrap_or(lump.len());
-    Some(String::from_utf8_lossy(&lump[..end]))
-}
-
-/// Worldspawn message as one line: `\n` escapes and newlines become spaces,
-/// coloured (high-bit) characters become plain.
-pub fn clean_message(m: &str) -> String {
-    let m = m.replace("\\n", " ");
-    let s: String = m.bytes().map(|b| (b & 0x7f) as char).map(|c| if c.is_ascii_control() { ' ' } else { c }).collect();
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+mod maps;
+pub use maps::{MapInfo, clean_message, entity_lump, maps, maps_roots};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn basedir() -> Option<std::path::PathBuf> {
-        let d = std::env::var_os("QUAKE_BASEDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vkQuake directory with maps"));
-        d.join("id1").is_dir().then_some(d)
-    }
-
-    #[test]
-    fn launch_args_and_cleaning() {
-        let m = |dir: &str, base| ModInfo { dir: dir.into(), title: String::new(), base, blurb: vec![] };
-        assert!(m("id1", Base::Id).launch_args().is_empty());
-        assert_eq!(m("hipnotic", Base::Hipnotic).launch_args(), ["-game", "hipnotic"]);
-        assert_eq!(m("foo", Base::Rogue).launch_args(), ["-rogue", "-game", "foo"]);
-        assert_eq!(m("oxy", Base::Mod("ad".into())).launch_args(), ["-game", "ad", "-game", "oxy"]);
-        assert_eq!(m("oxy", Base::Mod("ad".into())).game_dirs(), ["ad", "oxy"]);
-        assert_eq!(Base::parse("AD"), Base::Mod("AD".into()));
-        assert_eq!(Base::parse("quoth"), Base::Quoth);
-        assert_eq!(Base::parse("../x"), Base::Id);
-        assert_eq!(clean_message("The\\nSlipgate  Complex\n"), "The Slipgate Complex");
-        assert_eq!(blurb("=====\n\n  Title: Foo  \n--\nby someone\n", 1), ["Title: Foo"]);
-        assert!(entity_lump(&[0; 6]).is_none());
-    }
-
-    #[test]
-    fn needed_mod_from_readme() {
-        let r = "Title : X\nMod Needed\t\t: Arcane Dimension 1.7\nBase : -\n";
-        assert_eq!(needed_mod(r).as_deref(), Some("Arcane Dimension 1.7"));
-        assert_eq!(needed_mod("Base : -\nRequires : none\n"), None);
-        let m = |d: &str, t: &str| ModInfo { dir: d.into(), title: t.into(), base: Base::Id, blurb: vec![] };
-        let mods = [m("id1", "Quake"), m("ad", "Arcane Dimensions"), m("quoth", "quoth"), m("oxy", "oxy")];
-        assert_eq!(needed_dir("Arcane Dimension 1.7", &mods, "oxy").as_deref(), Some("ad"));
-        assert_eq!(needed_dir("Quoth 2.2", &mods, "oxy").as_deref(), Some("quoth"));
-        assert_eq!(needed_dir("AD 1.80", &mods, "oxy").as_deref(), Some("ad"));
-        assert_eq!(needed_dir("Quake", &mods, "oxy"), None);
-        assert_eq!(needed_dir("Something else", &mods, "oxy"), None);
-    }
-
-    #[test]
-    fn scan_roots_merges_and_resolves_cross_root_base() {
-        let base = std::env::temp_dir().join(format!("qui-mods-roots-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let (b, u) = (base.join("base"), base.join("mods"));
-        for d in [b.join("id1/maps"), b.join("ad/maps"), u.join("ad/maps"), u.join("pack/maps")] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        std::fs::write(b.join("ad/progs.dat"), "p").unwrap();
-        std::fs::write(u.join("pack/modinfo.txt"), "title \"User Pack\"\nbase ad\n").unwrap();
-        let mods = scan_roots(&[&b, &u]);
-        assert_eq!(mods.iter().filter(|m| m.dir == "ad").count(), 1, "merged into one entry");
-        let pack = mods.iter().find(|m| m.dir == "pack").unwrap();
-        assert_eq!(pack.title, "User Pack");
-        assert_eq!(pack.base, Base::Mod("ad".into()));
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn scan_real_basedir() {
-        let Some(b) = basedir() else { return };
-        let mods = scan(&b);
-        assert_eq!(mods[0].dir, "id1");
-        assert_eq!(mods[0].title, "Quake");
-        let hip = mods.iter().find(|m| m.dir == "hipnotic").unwrap();
-        assert_eq!(hip.base, Base::Hipnotic);
-        // an AD map pack without progs, found by its readme's "Mod Needed"
-        if let Some(oxy) = mods.iter().find(|m| m.dir == "Oxyblack_Fortress_by_Heresy")
-            && b.join("ad").is_dir()
-        {
-            assert_eq!(oxy.base, Base::Mod("ad".into()));
-        }
-        // mods with their own progs keep running on id1
-        if let Some(ad) = mods.iter().find(|m| m.dir == "ad") {
-            assert_eq!(ad.base, Base::Id);
-        }
-        let maps = maps(&b, "id1");
-        assert_eq!(maps[0].name, "start");
-        let e1m1 = maps.iter().find(|m| m.name == "e1m1").unwrap();
-        assert_eq!(e1m1.title, "The Slipgate Complex");
-        assert!(!maps.iter().any(|m| m.name.starts_with("b_")));
-        if b.join("ad").is_dir() {
-            assert!(super::maps(&b, "ad").iter().any(|m| m.name == "ad_sepulcher"));
-        }
-    }
-}
+mod tests;

@@ -11,7 +11,12 @@
 //! dir of its own, so every release shows up as its own entry in Map Packs.
 //! Content for other mods (ad, copper, ...) goes into that mod's dir.
 
+mod install;
 mod worker;
+
+pub use install::install;
+#[cfg(test)]
+use install::unpack;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -233,6 +238,11 @@ pub fn plan(install: &Install, names: &[String], own: &str) -> (Vec<(String, Str
     (out, base)
 }
 
+/// True when `root` has game dir `d`, as a folder or a zip.
+pub fn game_exists(root: &Path, d: &str) -> bool {
+    root.join(d).is_dir() || qcore::fs::zip_games(root).iter().any(|z| z.dir.eq_ignore_ascii_case(d))
+}
+
 /// Game dirs that a plan writes to but that do not exist yet in any root and
 /// would only get maps: these are mods the release needs installed first.
 pub fn missing_mods(planned: &[(String, String)], roots: &[&Path], own: &str) -> Vec<String> {
@@ -244,153 +254,11 @@ pub fn missing_mods(planned: &[(String, String)], roots: &[&Path], own: &str) ->
     }
     let mut v: Vec<String> = dirs
         .into_iter()
-        .filter(|&(d, maps_only)| maps_only && d != own && !roots.iter().any(|r| r.join(d).is_dir()))
+        .filter(|&(d, maps_only)| maps_only && d != own && !roots.iter().any(|r| game_exists(r, d)))
         .map(|(d, _)| d.to_string())
         .collect();
     v.sort();
     v
-}
-
-/// The download is the file the index names: mirrors and plain `http://` urls
-/// aren't trusted, its SHA-256 is.
-fn verify(r: &Release, zip: &Path) -> Result<(), String> {
-    let mut f = std::fs::File::open(zip).map_err(|e| format!("{}: {e}", zip.display()))?;
-    let got = qcore::sha256::hex(&mut f).map_err(|e| format!("{}: {e}", zip.display()))?;
-    if got != r.sha {
-        return Err("the download does not match its checksum".into());
-    }
-    Ok(())
-}
-
-/// Most an archive may unpack to (the largest mods are a few GB).
-const MAX_UNPACKED: u64 = 8 << 30;
-
-/// Files a release may not bring into a game dir that isn't its own.
-fn takes_over(rest: &str) -> bool {
-    let file = rest.rsplit('/').next().unwrap_or(rest);
-    let ext = file.rsplit_once('.').map_or("", |(_, e)| e);
-    matches!(file, "progs.dat" | "csprogs.dat" | "modinfo.txt") || matches!(ext, "cfg" | "rc")
-}
-
-/// Why the plan can't be installed, if it would change somebody else's game
-/// dir: `ours` are the dirs the archive installed earlier. Maps and the like
-/// may be added to any mod, but never over a different file.
-fn conflict(planned: &[(String, String)], pack: &qcore::fs::Pack, install_root: &Path, basedir: &Path, ours: &[String]) -> Option<String> {
-    planned.iter().find_map(|(dest, name)| {
-        let (dir, rest) = dest.split_once('/')?;
-        // (`id1` content goes to the release's own dir, see `plan`)
-        if dir == "id1" {
-            return Some(dest.clone());
-        }
-        let mine = ours.iter().any(|o| o.eq_ignore_ascii_case(dir));
-        let foreign = basedir.join(dir).is_dir() || (install_root.join(dir).is_dir() && !mine);
-        if !foreign {
-            return None;
-        }
-        let differs = [install_root, basedir].iter().any(|r| {
-            let p = r.join(dest);
-            p.is_file() && std::fs::read(p).ok() != pack.read(name)
-        });
-        (differs || takes_over(rest)).then(|| dest.clone())
-    })
-}
-
-/// Unpacks `zip` into `install_root` (the user data `mods/` folder), checking
-/// `basedir` and `install_root` for already-installed dependencies; `ours` are
-/// the game dirs installed this way before. All or nothing. Returns the
-/// game dir to show the release under. A `modinfo.txt` names the own dir (and
-/// its base).
-pub fn install(r: &Release, zip: &Path, install_root: &Path, basedir: &Path, ours: &[String]) -> Result<String, String> {
-    verify(r, zip)?;
-    let pack = qcore::fs::Pack::load_pk3(zip).ok_or(qcore::t!("the download is not a valid zip"))?;
-    let own = r.stem.clone();
-    let (planned, base) = plan(&r.install, pack.names(), &own);
-    if planned.is_empty() {
-        return Err(qcore::t!("nothing to install for this engine").into());
-    }
-    let roots = [basedir, install_root];
-    let missing = missing_mods(&planned, &roots, &own);
-    if !missing.is_empty() {
-        return Err(qcore::tr!("needs {} installed first", missing.join(", ")));
-    }
-    let existed: Vec<String> = planned
-        .iter()
-        .filter_map(|(d, _)| d.split('/').next())
-        .filter(|d| roots.iter().any(|r| r.join(d).is_dir()))
-        .map(str::to_string)
-        .collect();
-    // a mod built on a mission pack or another mod (deps like
-    // quoth2pt2full_2, ad_v1_80p1final) needs it mounted
-    let installed: Vec<String> = qui::mods::scan_roots(&roots).into_iter().map(|m| m.dir).collect();
-    let dep_base = dep_base(&r.deps, &installed, &own);
-    let base = base.map(str::to_string).or_else(|| dep_base.clone());
-    if planned.iter().filter_map(|(_, n)| pack.size(n)).sum::<u64>() > MAX_UNPACKED {
-        return Err("the archive unpacks to too much".into());
-    }
-    if let Some(dest) = conflict(&planned, &pack, install_root, basedir, ours) {
-        return Err(format!("it would replace {dest}, which is already installed"));
-    }
-    unpack(&planned, &pack, install_root, &r.sha)?;
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for (d, _) in &planned {
-        *counts.entry(d.split('/').next().unwrap_or("")).or_default() += 1;
-    }
-    // the own dir counts only when it is playable (not just a stray readme)
-    if qui::mods::is_game_dir(&install_root.join(&own)) {
-        let q = |t: &str| t.replace('"', "'");
-        let mut info = format!("title \"{}\"\n", q(&r.title));
-        if let Some(b) = base {
-            info += &format!("base {b}\n");
-        }
-        if !r.description.is_empty() {
-            info += &format!("description \"{}\"\n", q(&r.description));
-        }
-        std::fs::write(install_root.join(&own).join("modinfo.txt"), info).map_err(|e| e.to_string())?;
-        return Ok(own);
-    }
-    counts.remove(own.as_str());
-    let shown = counts.into_iter().max_by_key(|&(_, n)| n).map(|(d, _)| d.to_string()).unwrap_or(own);
-    // a game dir this release created itself (e.g. `bluemonday/`) gets its
-    // title and base too; dirs that were already there (`ad/`) are left alone
-    if let Some(b) = dep_base
-        && !existed.contains(&shown)
-        && !BASES.contains(&shown.as_str())
-        && !shown.eq_ignore_ascii_case(&b)
-        && qui::mods::is_game_dir(&install_root.join(&shown))
-        && !install_root.join(&shown).join("modinfo.txt").exists()
-    {
-        let info = format!("title \"{}\"\nbase {b}\n", r.title.replace('"', "'"));
-        std::fs::write(install_root.join(&shown).join("modinfo.txt"), info).map_err(|e| e.to_string())?;
-    }
-    Ok(shown)
-}
-
-/// Everything is unpacked beside its place first, so an archive that fails
-/// halfway (or a full disk) leaves nothing behind.
-fn unpack(planned: &[(String, String)], pack: &qcore::fs::Pack, install_root: &Path, sha: &str) -> Result<(), String> {
-    let staging = install_root.join(format!(".unpacking-{}", &sha[..12]));
-    let _ = std::fs::remove_dir_all(&staging);
-    let put = || {
-        let mkdir = |p: &Path| p.parent().map_or(Ok(()), |d| std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display())));
-        for (dest, name) in planned {
-            let data = pack.read(name).ok_or_else(|| qcore::tr!("couldn't unpack {}", name))?;
-            let path = staging.join(dest);
-            mkdir(&path)?;
-            std::fs::write(&path, data).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-        for (dest, _) in planned {
-            let (from, to) = (staging.join(dest), install_root.join(dest));
-            mkdir(&to)?;
-            // (two entries may map to one file)
-            if from.is_file() {
-                std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-            }
-        }
-        Ok(())
-    };
-    let r = put();
-    let _ = std::fs::remove_dir_all(&staging);
-    r
 }
 
 /// `installed.txt`: one `sha256 dir` line per installed release.

@@ -4,6 +4,8 @@
 //! the loose directory is pushed first, then `pak0.pak`, `pak1.pak`, ... each
 //! on top (so paks override loose files in the same dir, higher paks win), then
 //! `*.pk3` sorted by name (QSS-style). Later gamedirs override earlier ones.
+//! A `.zip` in a root is a game dir too, mounted below a folder of the same
+//! name (`fs/zipdir.rs`).
 use crate::vfs;
 use crate::reader::Reader;
 use std::collections::{BTreeSet, HashMap};
@@ -12,6 +14,12 @@ use std::path::{Path, PathBuf};
 mod discovery;
 pub use discovery::kex_save_dirs;
 mod pack;
+mod zip;
+pub use zip::{RawEntry, crc32};
+mod zipdir;
+mod zipwrite;
+pub use zipwrite::ZipWriter;
+pub use zipdir::{ZipGame, ZipLayout, cache_dir, layout as zip_layout, set_cache_dir, zip_game, zip_games};
 pub use pack::*;
 
 #[derive(Debug)]
@@ -46,6 +54,11 @@ pub struct FileOrigin {
     pub pack: Option<PathBuf>,
 }
 
+enum Mount {
+    Dir(PathBuf),
+    Zip(ZipGame),
+}
+
 #[derive(Debug)]
 pub struct Fs {
     basedir: PathBuf,
@@ -54,6 +67,8 @@ pub struct Fs {
     game_dirs: Vec<String>,
     /// Lowest priority first; searched in reverse.
     paths: Vec<SearchPath>,
+    /// Unpack compressed paks inside zips into the cache (off for quick scans).
+    extract_nested: bool,
 }
 
 /// App-specific external storage on Android (`Android/data/<package>/files`), where the
@@ -67,7 +82,7 @@ pub const WEB_USER_ROOT: &str = "/quake-user";
 
 impl Fs {
     pub fn new(basedir: impl Into<PathBuf>) -> Self {
-        Self { basedir: basedir.into(), mod_roots: Vec::new(), game_dirs: Vec::new(), paths: Vec::new() }
+        Self { basedir: basedir.into(), mod_roots: Vec::new(), game_dirs: Vec::new(), paths: Vec::new(), extract_nested: true }
     }
 
     /// `QUAKE_BASEDIR`, local data (two child levels), or an installed Quake.
@@ -164,7 +179,9 @@ impl Fs {
     /// COM_AddGameDirectory. Ignored if already added (case-insensitive).
     /// Searches `basedir` and any `mod_roots`; mounts every existing copy in
     /// order so user-installed overlays (e.g. map packs for `ad`) layer cleanly
-    /// on top of `basedir`. Returns false if none exist.
+    /// on top of `basedir`. In each root, zips that are this game dir come
+    /// first, then the folder (its loose files win over the zip's). Returns
+    /// false if none exist.
     pub fn add_game_dir(&mut self, name: &str) -> bool {
         if self.game_dirs.iter().any(|g| g.eq_ignore_ascii_case(name)) {
             return true;
@@ -177,25 +194,53 @@ impl Fs {
         } else {
             self.basedir.join(name)
         };
-        let mut dirs = Vec::new();
-        if vfs::is_dir(&base_dir) {
-            dirs.push(base_dir);
-        }
-        for root in &self.mod_roots {
-            let d = root.join(name);
-            if vfs::is_dir(&d) && !dirs.contains(&d) {
-                dirs.push(d);
+        let mut found: Vec<Mount> = Vec::new();
+        let roots: Vec<PathBuf> = std::iter::once(self.basedir.clone()).chain(self.mod_roots.iter().cloned()).collect();
+        for (i, root) in roots.iter().enumerate() {
+            for z in zip_games(root).into_iter().filter(|z| z.dir.eq_ignore_ascii_case(name)) {
+                found.push(Mount::Zip(z));
+            }
+            let d = if i == 0 { base_dir.clone() } else { root.join(name) };
+            if vfs::is_dir(&d) && !found.iter().any(|m| matches!(m, Mount::Dir(x) if *x == d)) {
+                found.push(Mount::Dir(d));
             }
         }
-        if dirs.is_empty() {
+        if found.is_empty() {
             return false;
         }
         let game = self.game_dirs.len();
         self.game_dirs.push(name.to_string());
-        for dir in dirs {
-            self.mount_dir(game, dir);
+        for m in found {
+            match m {
+                Mount::Dir(d) => self.mount_dir(game, d),
+                Mount::Zip(z) => self.mount_zip(game, &z),
+            }
         }
         true
+    }
+
+    /// Leaves compressed paks inside zips unmounted instead of unpacking
+    /// them (for scans that only look at a mod's top level).
+    pub fn set_extract_nested(&mut self, on: bool) {
+        self.extract_nested = on;
+    }
+
+    /// `len` bytes at `offset` of a file, without reading the rest when it
+    /// can be helped (a loose file seeks, a zip entry inflates no further).
+    pub fn read_at(&self, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let path = path.replace('\\', "/");
+        match self.find(&path)? {
+            (sp, None) => sp.pack()?.read_at(&path, offset, len),
+            (_, Some(f)) => {
+                let mut r = vfs::open_read(&f).ok()?;
+                let end = r.seek(SeekFrom::End(0)).ok()?;
+                let n = usize::try_from(end.saturating_sub(offset)).ok()?.min(len);
+                let mut buf = vec![0u8; n];
+                r.seek(SeekFrom::Start(offset)).ok()?;
+                r.read_exact(&mut buf).ok()?;
+                Some(buf)
+            }
+        }
     }
 
     fn mount_dir(&mut self, game: usize, dir: PathBuf) {
@@ -372,3 +417,6 @@ fn resolve_loose(dir: &Path, path: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod zip_tests;

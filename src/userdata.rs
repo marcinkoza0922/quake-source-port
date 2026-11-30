@@ -95,6 +95,7 @@ pub fn init(cli_override: Option<&Path>) {
     if let Ok(mut g) = CONFIGURED.write() {
         *g = loaded;
     }
+    qcore::fs::set_cache_dir(Some(zip_cache_dir()));
 }
 
 /// Active selected parent directory (prefilled with the default location).
@@ -139,6 +140,12 @@ pub fn game_dir(game: &str) -> PathBuf {
 /// User-installed map packs / Quaddicted installs (`<root>/mods`).
 pub fn mods_dir() -> PathBuf {
     root().join("mods")
+}
+
+/// What zipped map packs need unpacked or remembered (`<root>/zipcache`):
+/// paks compressed inside a zip, Level Select lists per zip.
+pub fn zip_cache_dir() -> PathBuf {
+    root().join("zipcache")
 }
 
 /// Quaddicted index cache and `installed.txt` (`<root>/quaddicted`).
@@ -242,6 +249,7 @@ pub fn set_parent(selected: &Path, persist: bool) -> Result<PathBuf, String> {
     if let Ok(mut g) = CONFIGURED.write() {
         *g = (!is_default).then_some(norm.clone());
     }
+    qcore::fs::set_cache_dir(Some(zip_cache_dir()));
     if persist && !cfg!(target_arch = "wasm32") {
         let ptr = pointer_path();
         if is_default {
