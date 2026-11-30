@@ -19,7 +19,7 @@ pub use zip::{RawEntry, crc32};
 mod zipdir;
 mod zipwrite;
 pub use zipwrite::ZipWriter;
-pub use zipdir::{ZipGame, ZipLayout, cache_dir, layout as zip_layout, set_cache_dir, zip_game, zip_games};
+pub use zipdir::{PendingPak, ZipGame, ZipLayout, pending_paks, cache_dir, layout as zip_layout, set_cache_dir, zip_game, zip_games};
 pub use pack::*;
 
 #[derive(Debug)]

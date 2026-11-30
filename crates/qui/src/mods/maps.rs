@@ -25,6 +25,11 @@ pub fn maps(basedir: &Path, dir: &str) -> Vec<MapInfo> {
 /// Only each map's header and entity lump are read; for maps compressed in
 /// a zip, the result is kept in a list per zip in the file cache.
 pub fn maps_roots(roots: &[&Path], dir: &str) -> Vec<MapInfo> {
+    maps_roots_with(roots, dir, &mut |_, _| {})
+}
+
+/// [`maps_roots`], calling `progress(done, total)` as maps are read.
+pub fn maps_roots_with(roots: &[&Path], dir: &str, progress: &mut dyn FnMut(usize, usize)) -> Vec<MapInfo> {
     let Some((&first, rest)) = roots.split_first() else { return Vec::new() };
     let mut fs = Fs::new(first);
     for r in rest {
@@ -35,26 +40,28 @@ pub fn maps_roots(roots: &[&Path], dir: &str) -> Vec<MapInfo> {
     }
     let mut lists: HashMap<PathBuf, ZipList> = HashMap::new();
     let mut out: Vec<MapInfo> = Vec::new();
-    for p in fs.list("maps/", ".bsp") {
+    let all = fs.list("maps/", ".bsp");
+    for (i, p) in all.iter().enumerate() {
+        progress(i, all.len());
         let Some(name) = p.get(5..p.len() - 4).map(str::to_ascii_lowercase) else { continue };
         if name.contains('/') || name.starts_with("b_") {
             continue;
         }
-        let zip = fs.origin(&p).and_then(|o| o.pack).filter(|z| z.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")));
+        let zip = fs.origin(p).and_then(|o| o.pack).filter(|z| z.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")));
         let title = match zip {
             Some(z) => {
                 let list = lists.entry(z.clone()).or_insert_with(|| ZipList::load(&z));
                 match list.maps.get(&name) {
                     Some(t) => t.clone(),
                     None => {
-                        let t = probe(&fs, &p);
+                        let t = probe(&fs, p);
                         list.maps.insert(name.clone(), t.clone());
                         list.dirty = true;
                         t
                     }
                 }
             }
-            None => probe(&fs, &p),
+            None => probe(&fs, p),
         };
         if let Some(title) = title {
             out.push(MapInfo { name, title });

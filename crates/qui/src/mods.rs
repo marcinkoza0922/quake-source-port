@@ -370,7 +370,7 @@ fn blurb(text: &str, n: usize) -> Vec<String> {
 }
 
 mod maps;
-pub use maps::{MapInfo, clean_message, entity_lump, maps, maps_roots};
+pub use maps::{MapInfo, clean_message, entity_lump, maps, maps_roots, maps_roots_with};
 
 #[cfg(test)]
 mod tests;

@@ -26,6 +26,7 @@ mod commands;
 mod render_commands;
 mod compat_cmds;
 mod quaddicted_cli;
+mod zip_prep;
 mod ref_cmds;
 mod bugreport;
 mod foreign_cvars;
@@ -326,6 +327,8 @@ pub struct Host {
     console_sound_id: u32,
     /// `quaddicted_list` / `quaddicted_install` in progress.
     qd_cli: Option<quaddicted_cli::QdCli>,
+    /// A zipped pack's paks being unpacked / maps being read (`zip_prep`).
+    zip_prep: Option<zip_prep::ZipPrep>,
     /// `togglezoom` / `+zoom` / `-zoom`: (zoom 0..=1, direction -1/0/1).
     zoom: (f32, f32),
     /// `cd` console command state (enabled, paused, remap, current track).
@@ -460,6 +463,7 @@ impl Host {
             menu_music: false,
             console_sound_id: 0,
             qd_cli: None,
+            zip_prep: None,
             zoom: (0.0, 0.0),
             cd: crate::audio::soundtrack::CdState::new(),
             demo: None,

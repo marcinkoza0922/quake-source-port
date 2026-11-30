@@ -229,6 +229,7 @@ impl Host {
         let idle = self.cbuf.is_empty();
         self.menu.sync_setup(&mut self.server.core.cvars, self.server.core.spawns, idle);
         self.qd_cli_frame();
+        self.zip_prep_frame();
         if self.startup < 2 {
             self.startup += 1;
             if self.startup == 1 {

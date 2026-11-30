@@ -1026,6 +1026,18 @@ records (qbj3 zipped is over 4 GB) and lists entries it can't read
 download with any. `qcore::fs::ZipWriter` writes zips with raw-copied
 entries, used by the Quaddicted installer.
 
+The slow first look runs off the main thread (`src/host/zip_prep.rs`):
+opening a zipped pack's level list (`_modmaps`) or launching it (`game`)
+first unpacks its pending paks (`qcore::fs::pending_paks`,
+`PendingPak::unpack` with byte progress) and, for the list, reads its maps
+(`qui::mods::maps_roots_with`), then fills the list or relaunches. A panel
+over everything shows "Preparing <title>...", a bar (unpacking is 80% of
+it when there are paks) with a highlight sweeping along it, the pak and MB
+or maps read, and the percentage; it fades in after 0.15 s so quick jobs
+don't flash. The list page says nothing (not "no maps") while it waits. A
+`-game` on the command line still unpacks at startup, before there is a
+window. Temp files of an unpack cut short are removed after an hour.
+
 Measured 2026-11-29 (release build, warm page cache, 3 runs; the zips are
 `zip -r` of the loose dirs, so AD's paks are deflated inside):
 

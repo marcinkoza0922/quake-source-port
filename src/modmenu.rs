@@ -109,6 +109,8 @@ pub struct ModMenu {
     sel: usize,
     pub maps: Vec<MapInfo>,
     pub stats: Stats,
+    /// The level list is still being read (a zipped pack's first look).
+    pub maps_loading: bool,
     /// Map page cursor: 0 = "Start" (when unfiltered), or maps.
     map_cursor: usize,
     map_scroll: usize,
@@ -160,6 +162,7 @@ impl ModMenu {
     }
 
     pub fn set_maps(&mut self, maps: Vec<MapInfo>, stats: Stats) {
+        self.maps_loading = false;
         self.maps = maps;
         self.stats = stats;
         self.map_filter.clear();
@@ -662,7 +665,7 @@ impl ModMenu {
                 }
             }
         }
-        if self.maps.is_empty() {
+        if self.maps.is_empty() && !self.maps_loading {
             center(c, TOP + 2.0 * ROW_H + 1.0, "no maps of its own");
         }
         self.draw_bar(c, Page::Maps);

@@ -140,6 +140,12 @@ fn zip_is_a_game_dir_under_its_folder() {
     assert!(fs.origin("maps/a.bsp").unwrap().pack.unwrap().ends_with("MyPack_v2.zip"));
 
     set_cache_dir(Some(cache.clone()));
+    let pending = pending_paks(&[&base], "mypack");
+    assert_eq!(pending.iter().map(|p| (p.name.as_str(), p.size)).collect::<Vec<_>>(), [("pak1.pak", pak1.len() as u64)]);
+    let mut seen = 0;
+    assert!(pending[0].unpack(&mut |n| seen = n));
+    assert_eq!(seen, pak1.len() as u64);
+    assert!(pending_paks(&[&base], "mypack").is_empty(), "unpacked once");
     for _ in 0..2 {
         let mut fs = Fs::new(&base);
         fs.add_game_dir("id1");
