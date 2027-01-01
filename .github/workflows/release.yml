@@ -165,7 +165,7 @@ jobs:
       - name: Build in VM
         # 1.4.0 and up hide the runner's AMX from the guest; with it, whether NetBSD 10.1
         # booted depended on which runner the job got.
-        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        uses: cross-platform-actions/action@db61eca8a6cb4d8310b1822dc596b86eac820d4e # v1.9.0
         with:
           operating_system: ${{ matrix.os }}
           version: ${{ matrix.version }}
